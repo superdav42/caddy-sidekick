@@ -499,6 +499,9 @@ func (s *Storage) SetWithKey(key string, metadata *Metadata, data []byte) error 
 
 	// Store on disk
 	if _, err := s.writeToDisk(key, metadata, data); err != nil {
+		if s.logger != nil {
+			s.logger.Error("Failed to store data on disk", zap.String("key", key), zap.Error(err))
+		}
 		return err
 	}
 	return nil
@@ -522,13 +525,9 @@ func (s *Storage) writeToDisk(key string, metadata *Metadata, data []byte) (bool
 	cacheDir := path.Join(s.loc, key)
 	dataFilePath := path.Join(cacheDir, "data")
 
-	// Store the data
+	// Store the data. Callers log failures: a background persist that lost a
+	// race with Flush fails here by design and is not an error.
 	if err := s.storeDataToDisk(cacheDir, dataFilePath, data, metadata); err != nil {
-		if s.logger != nil {
-			s.logger.Error("Failed to store data on disk",
-				zap.String("key", key),
-				zap.Error(err))
-		}
 		return false, err
 	}
 
@@ -612,6 +611,14 @@ func (s *Storage) persistAsync(key string, item *MemoryCacheItem, data []byte, m
 		}
 
 		if _, err := s.writeToDisk(key, md, data); err != nil {
+			if s.flushGen.Load() != gen {
+				// Flush moved the tree away mid-write; the flush wins.
+				metrics.RecordTierOperation("persist_skipped")
+				return
+			}
+			if s.logger != nil {
+				s.logger.Error("Failed to persist cache entry to disk", zap.String("key", key), zap.Error(err))
+			}
 			metrics.RecordTierOperation("persist_error")
 			return
 		}
