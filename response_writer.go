@@ -352,6 +352,7 @@ func (r *ResponseWriter) WriteHeader(status int) {
 		if decision.uncacheable() {
 			// Vary: Cookie or * — one entry per session is not a cache.
 			bypass = true
+			r.originUncacheable = statusCacheable
 			r.Debug("Bypass caching because the origin varies on Cookie or *",
 				zap.Strings("vary", decision.passthrough))
 		} else if r.baseKey != "" {
