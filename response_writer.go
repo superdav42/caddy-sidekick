@@ -86,6 +86,14 @@ func (w *bypassResponseWriter) applyHeaders(status int) {
 	}
 
 	hdr.Set(CacheHeaderName, "BYPASS")
+	// Keep the origin's own vary statement visible to downstream caches; the
+	// chokepoint below rewrites Vary from dims.
+	decision := parseResponseVary(hdr)
+	hdr.Del(VaryCookieHeader)
+	if w.sidekick.respectVaryEnabled() {
+		w.dims.Vary = decision.spec
+		w.dims.Passthrough = decision.passthrough
+	}
 	w.sidekick.applyDownstreamCacheHeaders(hdr, w.dims, state, nil)
 }
 
@@ -161,6 +169,11 @@ type ResponseWriter struct {
 	cacheMu  *sync.RWMutex
 	bufMu    sync.Mutex
 
+	// baseKey is the key before any learned vary dimensions. When the origin's
+	// response declares what it varies on, cacheKey is re-derived from baseKey so
+	// the entry is stored under the variant this request belongs to.
+	baseKey string
+
 	// keyDims records which request dimensions varied the cache key, and drives
 	// whether this response may be stored by a shared cache. See
 	// Sidekick.applyDownstreamCacheHeaders.
@@ -176,8 +189,55 @@ type ResponseWriter struct {
 	// a range afterwards: the client has already received a complete response.
 	fillAbandoned bool
 
+	// stored records that Close stored this response in the cache. Read by the
+	// request goroutine after Close returns.
+	stored bool
+
+	// originUncacheable records that the origin itself made this response
+	// uncacheable (private/no-store, a header we refuse to store,
+	// or a declared size over the limit), as opposed to a transient reason such as
+	// an error status. Such URLs are exempted from miss collapsing for a while.
+	originUncacheable bool
+
+	// aborted records that the origin handler failed (error or panic) after the
+	// response started; nothing captured may be stored.
+	aborted bool
+
+	// onBypass, when set, is called once when WriteHeader decides the response
+	// will not be stored. Miss collapsing uses it to release followers early.
+	onBypass func()
+
 	// Reference to parent
 	sidekick *Sidekick
+}
+
+// verifyComplete must be called when the origin handler has returned successfully,
+// before anything else rewrites the response headers. A body shorter or longer than
+// the origin's Content-Length was cut off somewhere; storing it would serve a broken
+// page to everyone.
+func (r *ResponseWriter) verifyComplete() {
+	if atomic.LoadInt32(&r.needCache) != 1 {
+		return
+	}
+	cl := r.ResponseWriter.Header().Get("Content-Length")
+	if cl == "" {
+		return
+	}
+	r.bufMu.Lock()
+	captured := r.totalSize
+	r.bufMu.Unlock()
+	if n, err := strconv.ParseInt(cl, 10, 64); err == nil && n != captured {
+		r.Debug("Not caching: body length differs from Content-Length",
+			zap.Int64("content_length", n), zap.Int64("captured", captured))
+		r.abortFill()
+	}
+}
+
+// abortFill marks the response as interrupted: the capture is incomplete and must
+// not be stored.
+func (r *ResponseWriter) abortFill() {
+	r.aborted = true
+	atomic.StoreInt32(&r.needCache, 0)
 }
 
 func (r *ResponseWriter) Unwrap() http.ResponseWriter {
@@ -254,6 +314,8 @@ func (r *ResponseWriter) Close() error {
 			cacheErr = r.SetWithKey(r.cacheKey, meta, dataToCache)
 			if cacheErr != nil {
 				r.Error("Failed to cache response", zap.Error(cacheErr))
+			} else {
+				r.stored = true
 			}
 		})
 		return cacheErr
@@ -276,9 +338,15 @@ func (r *ResponseWriter) WriteHeader(status int) {
 
 	hdr := r.Header()
 
+	// Whether the status alone allows caching. If it does and the response is
+	// still bypassed below, the reason is the origin's response itself, which is
+	// stable enough to exempt the URL from miss collapsing for a while.
+	statusCacheable := !bypass
+
 	// check if response should not be cached
 	if hasUncacheableHeader(hdr) {
 		bypass = true
+		r.originUncacheable = statusCacheable
 	}
 
 	// Check Content-Length if available
@@ -287,6 +355,7 @@ func (r *ResponseWriter) WriteHeader(status int) {
 			// Check if disk caching is disabled (0) or if size exceeds limit
 			if r.maxCacheableSize == 0 || (r.maxCacheableSize > 0 && size > int64(r.maxCacheableSize)) {
 				bypass = true
+				r.originUncacheable = statusCacheable
 				r.Debug("Bypass caching due to Content-Length exceeding disk limit", zap.Int64("size", size), zap.Int("limit", r.maxCacheableSize))
 			}
 		}
@@ -304,9 +373,39 @@ func (r *ResponseWriter) WriteHeader(status int) {
 		if strings.Contains(cc, "no-store") || strings.Contains(cc, "private") {
 			bypass = true
 			originPrivate = true
+			r.originUncacheable = statusCacheable
 			r.Debug("Bypass caching because the origin marked the response uncacheable",
 				zap.String("cache_control", cc))
 		}
+	}
+
+	// Respect what the origin says this response varies on. The private
+	// X-Sidekick-Vary declaration is consumed here and never sent downstream.
+	decision := parseResponseVary(hdr)
+	hdr.Del(VaryCookieHeader)
+	r.keyDims.Vary = decision.spec
+	r.keyDims.Passthrough = decision.passthrough
+	if r.sidekick.respectVaryEnabled() && !bypass {
+		if decision.uncacheable() {
+			// Vary: Cookie or * — one entry per session is not a cache.
+			bypass = true
+			r.originUncacheable = statusCacheable
+			r.Debug("Bypass caching because the origin varies on Cookie or *",
+				zap.Strings("vary", decision.passthrough))
+		} else if r.baseKey != "" {
+			if !r.sidekick.varyIdx.set(r.baseKey, decision.spec) {
+				bypass = true
+				r.Debug("Bypass caching because the vary index is full")
+			} else if decision.spec.empty() {
+				r.cacheKey = r.baseKey
+			} else {
+				r.cacheKey = decision.spec.variantKey(r.baseKey, r.Request)
+			}
+		}
+	} else if !r.sidekick.respectVaryEnabled() {
+		// respect_vary off: legacy behavior, the key ignores origin declarations.
+		r.keyDims.Vary = varySpec{}
+		r.keyDims.Passthrough = nil
 	}
 
 	if bypass {
@@ -320,6 +419,10 @@ func (r *ResponseWriter) WriteHeader(status int) {
 
 		hdr.Set(r.cacheHeaderName, "BYPASS")
 		r.sidekick.applyDownstreamCacheHeaders(hdr, r.keyDims, state, nil)
+		if r.onBypass != nil {
+			r.onBypass()
+			r.onBypass = nil
+		}
 		// Nothing will be cached, so there is no reason to hold the body back.
 		// Abandon the fill before any bytes are written and stream normally.
 		r.abandonCaptureBeforeBody()
