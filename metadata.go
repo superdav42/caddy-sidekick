@@ -2,6 +2,7 @@ package sidekick
 
 import (
 	"encoding/json"
+	"net"
 	"net/http"
 	"os"
 	"slices"
@@ -87,8 +88,23 @@ type Metadata struct {
 	Header    [][]string `json:"h,omitempty"`
 	Timestamp int64      `json:"t,omitempty"`
 	Path      string     `json:"p,omitempty"` // Original request path
+	// Host is the normalized request host (lowercase, no port) the entry was
+	// stored for. Host-scoped purges match on it; entries stored before it was
+	// recorded have no host and match every host-scoped purge (fail safe).
+	Host string `json:"o,omitempty"`
 
 	contentEncoding string
+}
+
+// normalizePurgeHost lowercases a host and strips any port and trailing dot, so
+// a request host and a purge host compare equal however they were written.
+func normalizePurgeHost(host string) string {
+	host = strings.ToLower(strings.TrimSpace(host))
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	return strings.TrimSuffix(host, ".")
 }
 
 func NewMetadata(stateCode int, hdr http.Header) *Metadata {
