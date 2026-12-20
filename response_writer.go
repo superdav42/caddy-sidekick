@@ -28,7 +28,8 @@ func NewResponseWriter(rw http.ResponseWriter, r *http.Request, storage *Storage
 		keyDims:        dims,
 
 		// keep original request info
-		origUrl: *r.URL,
+		origUrl:  *r.URL,
+		origHost: normalizePurgeHost(r.Host),
 
 		cacheMaxSize:       int(s.CacheMemoryItemMaxSize),
 		maxCacheableSize:   int(s.CacheDiskItemMaxSize),
@@ -147,6 +148,9 @@ type ResponseWriter struct {
 	streamToDiskSize   int
 
 	origUrl url.URL
+	// origHost is the normalized request host, recorded with the entry so purges
+	// can be scoped to one site when several hosts share a cache.
+	origHost string
 
 	// -1 means header not send yet
 	status int32
@@ -274,6 +278,7 @@ func (r *ResponseWriter) Close() error {
 			if meta == nil {
 				return
 			}
+			meta.Host = r.origHost
 
 			// Debug logging for caching
 			contentEncoding := hdr.Get("Content-Encoding")

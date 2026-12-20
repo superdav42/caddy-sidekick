@@ -1965,8 +1965,12 @@ func (s *Sidekick) handlePurgeRequest(w http.ResponseWriter, r *http.Request, st
 	}
 
 	// Parse request body for paths
+	// Host (optional) scopes the purge to entries stored for that host. Several
+	// sites often share one cache; without a host, paths match every site and
+	// "/*" flushes them all, so one site's purge empties every other site's cache.
 	var purgeRequest struct {
 		Paths []string `json:"paths"`
+		Host  string   `json:"host"`
 	}
 
 	// Read body if present
@@ -1997,12 +2001,20 @@ func (s *Sidekick) handlePurgeRequest(w http.ResponseWriter, r *http.Request, st
 	// "/*" matches every stored entry (each one records a path starting with "/"),
 	// so it is a full flush. Doing it as one would otherwise mean a metadata scan
 	// and a per-entry delete across the whole cache, under this lock.
+	purgeHost := normalizePurgeHost(purgeRequest.Host)
 	purgeAll := len(purgeRequest.Paths) == 0
 	for _, p := range purgeRequest.Paths {
 		if strings.TrimSpace(p) == "/*" {
 			purgeAll = true
 			break
 		}
+	}
+
+	// A host-scoped full purge removes only that host's entries (and legacy
+	// entries without a recorded host): one metadata scan instead of a flush.
+	if purgeAll && purgeHost != "" {
+		purgeRequest.Paths = []string{"/*"}
+		purgeAll = false
 	}
 
 	// If no paths specified or empty body, purge everything
@@ -2121,7 +2133,7 @@ func (s *Sidekick) handlePurgeRequest(w http.ResponseWriter, r *http.Request, st
 						zap.Bool("hasPath", meta.Path != ""),
 						zap.Bool("matches", meta.Path != "" && pathMatcher(meta.Path)))
 
-					if meta.Path != "" && pathMatcher(meta.Path) {
+					if meta.Path != "" && pathMatcher(meta.Path) && purgeHostMatches(purgeHost, meta.Host) {
 						keysToPurge = append(keysToPurge, key)
 						s.logger.Debug("sidekick - will purge key", zap.String("key", key))
 					}
@@ -2159,6 +2171,14 @@ func (s *Sidekick) handlePurgeRequest(w http.ResponseWriter, r *http.Request, st
 		s.logger.Error("Error writing purge response", zap.Error(err))
 	}
 	return nil
+}
+
+// purgeHostMatches reports whether an entry stored for entryHost is covered by a
+// purge scoped to purgeHost. An unscoped purge covers every entry; an entry with
+// no recorded host (stored before hosts were recorded) is covered by every purge,
+// so a scoped purge can never leave stale content behind.
+func purgeHostMatches(purgeHost, entryHost string) bool {
+	return purgeHost == "" || entryHost == "" || entryHost == purgeHost
 }
 
 // dedupeKeys concatenates key lists, dropping repeats while keeping first-seen order.
