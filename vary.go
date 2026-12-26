@@ -5,9 +5,12 @@ import (
 	"fmt"
 	"net/http"
 	"net/textproto"
+	"os"
 	"slices"
 	"strings"
 	"sync"
+
+	"go.uber.org/zap"
 )
 
 // VaryCookieHeader is the response header an application uses to declare that a
@@ -124,13 +127,15 @@ func validToken(s string) bool {
 }
 
 // varyIndex remembers, per base key, the vary spec its responses declared, so a
-// later request can be looked up under the right variant key. It is a bounded
-// in-memory hint: after a restart the first request for a URL misses and the spec
-// is learned again from the origin's response.
+// later request can be looked up under the right variant key. It is bounded, and kept
+// on disk when opened with openVaryIndex. For a URL it does not know, the request
+// misses and the spec is learned again from the origin's response.
 type varyIndex struct {
 	mu      sync.RWMutex
 	entries map[string]varySpec
 	max     int
+	file    *os.File // nil: memory only
+	logger  *zap.Logger
 }
 
 func newVaryIndex(max int) *varyIndex {
@@ -153,14 +158,22 @@ func (x *varyIndex) get(base string) (varySpec, bool) {
 func (x *varyIndex) set(base string, spec varySpec) bool {
 	x.mu.Lock()
 	defer x.mu.Unlock()
+	known, exists := x.entries[base]
 	if spec.empty() {
-		delete(x.entries, base)
+		if exists {
+			delete(x.entries, base)
+			x.record(base, spec)
+		}
 		return true
 	}
-	if _, exists := x.entries[base]; !exists && len(x.entries) >= x.max {
+	if exists && slices.Equal(known.Headers, spec.Headers) && slices.Equal(known.Cookies, spec.Cookies) {
+		return true
+	}
+	if !exists && len(x.entries) >= x.max {
 		return false
 	}
 	x.entries[base] = spec
+	x.record(base, spec)
 	return true
 }
 

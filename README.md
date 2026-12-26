@@ -583,9 +583,11 @@ itself, per URL, and Sidekick stores one entry per variant:
   never sent downstream.
 - `Vary: Cookie` and `Vary: *` are not stored (they mean one copy per session).
 
-The spec is learned from the first response for a URL and kept in a bounded in-memory
-index (`vary_index_max`, default 100000). After a restart the first request for a URL
-misses and the spec is learned again. Purging a path removes every variant.
+The spec is learned from the first response for a URL and kept in a bounded index
+(`vary_index_max`, default 100000). The index is saved to `<cache_dir>.vary-index`, so
+varied pages in the disk cache are still found after a config reload or restart. If that
+file cannot be written, the index is in memory only and is learned again. Purging a path
+removes every variant.
 
 `vary_cdn_no_store` (default `true`) adds `CDN-Cache-Control: no-store` and
 `Cloudflare-CDN-Cache-Control: no-store` to varied responses, because most CDNs ignore

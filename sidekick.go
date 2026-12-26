@@ -1122,7 +1122,9 @@ func (s *Sidekick) Provision(ctx caddy.Context) error {
 		enabled := true
 		s.VaryCDNNoStore = &enabled
 	}
-	s.varyIdx = newVaryIndex(s.VaryIndexMax)
+	if *s.RespectVary {
+		s.varyIdx = openVaryIndex(s.CacheDir, s.VaryIndexMax, s.logger)
+	}
 
 	// A fill larger than what the cache would ever accept is wasted work, so the
 	// disk item ceiling is the natural default.
@@ -3087,6 +3089,9 @@ func (s *Sidekick) Cleanup() error {
 	// The metrics will be cleaned up when the admin module is unloaded
 	if s.logger != nil {
 		s.logger.Debug("Sidekick cleanup called")
+	}
+	if s.varyIdx != nil {
+		s.varyIdx.close()
 	}
 	return nil
 }

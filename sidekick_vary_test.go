@@ -1,9 +1,12 @@
 package sidekick
 
 import (
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -11,6 +14,7 @@ import (
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
 )
 
 // varyTestSidekick is a serving Sidekick with vary support enabled, as Provision
@@ -205,4 +209,47 @@ func TestParseResponseVary(t *testing.T) {
 	assert.Equal(t, []string{"Cf-Ipcountry", "X-Lang"}, d.spec.Headers)
 	assert.Equal(t, []string{"a", "b"}, d.spec.Cookies)
 	assert.False(t, d.uncacheable())
+}
+
+// A config reload builds a new Sidekick on the same cache directory. Pages that vary
+// must still be found on disk afterwards.
+func TestVaryIndexSurvivesReload(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "cache")
+	require.NoError(t, os.MkdirAll(dir, 0o755))
+	key := func(c string) string { return strings.Repeat(c, 32) }
+	eur := varySpec{Headers: []string{"Cf-Ipcountry"}, Cookies: []string{"currency"}}
+
+	x := openVaryIndex(dir, 0, zap.NewNop())
+	require.True(t, x.set(key("a"), eur))
+	require.True(t, x.set(key("b"), eur))
+	require.True(t, x.set(key("b"), varySpec{}))
+	x.close()
+	f, err := os.OpenFile(dir+varyIndexSuffix, os.O_APPEND|os.O_WRONLY, 0)
+	require.NoError(t, err)
+	_, _ = f.WriteString(`{"k":"` + key("c") + `","h":["bad name"]}` + "\n" + `{"k":"trunc`)
+	require.NoError(t, f.Close())
+
+	y := openVaryIndex(dir, 0, zap.NewNop())
+	defer y.close()
+	got, ok := y.get(key("a"))
+	assert.True(t, ok)
+	assert.Equal(t, eur, got)
+	assert.Len(t, y.entries, 1, "forgotten and damaged records are not loaded")
+}
+
+func TestVaryIndexFullFileKeepsNewestHalf(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "cache")
+	require.NoError(t, os.MkdirAll(dir, 0o755))
+	spec := varySpec{Headers: []string{"Cf-Ipcountry"}}
+	x := openVaryIndex(dir, 10, zap.NewNop())
+	for i := 0; i < 10; i++ {
+		require.True(t, x.set(fmt.Sprintf("%032d", i), spec))
+	}
+	x.close()
+	y := openVaryIndex(dir, 10, zap.NewNop())
+	defer y.close()
+	assert.Len(t, y.entries, 5)
+	_, newest := y.get(fmt.Sprintf("%032d", 9))
+	assert.True(t, newest)
+	assert.True(t, y.set(fmt.Sprintf("%032d", 99), spec))
 }
