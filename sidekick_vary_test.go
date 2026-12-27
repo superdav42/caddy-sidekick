@@ -253,3 +253,25 @@ func TestVaryIndexFullFileKeepsNewestHalf(t *testing.T) {
 	assert.True(t, newest)
 	assert.True(t, y.set(fmt.Sprintf("%032d", 99), spec))
 }
+
+// `caddy validate` provisions the module, often as root. It must not leave a file the
+// server's user cannot read, and an unreadable one must not disable persistence.
+func TestVaryIndexIsWrittenOnlyWhenLearning(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "cache")
+	require.NoError(t, os.MkdirAll(dir, 0o755))
+	key := strings.Repeat("a", 32)
+	spec := varySpec{Headers: []string{"Cf-Ipcountry"}}
+
+	openVaryIndex(dir, 0, zap.NewNop()).close()
+	assert.NoFileExists(t, dir+varyIndexSuffix)
+
+	require.NoError(t, os.WriteFile(dir+varyIndexSuffix, nil, 0o000))
+	x := openVaryIndex(dir, 0, zap.NewNop())
+	require.True(t, x.set(key, spec))
+	x.close()
+
+	y := openVaryIndex(dir, 0, zap.NewNop())
+	defer y.close()
+	_, ok := y.get(key)
+	assert.True(t, ok)
+}

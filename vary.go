@@ -134,7 +134,9 @@ type varyIndex struct {
 	mu      sync.RWMutex
 	entries map[string]varySpec
 	max     int
-	file    *os.File // nil: memory only
+	path    string   // "": memory only
+	file    *os.File // opened when the first spec is recorded
+	order   []string // keys loaded from path, oldest first, until it is compacted
 	logger  *zap.Logger
 }
 
