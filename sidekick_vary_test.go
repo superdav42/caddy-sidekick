@@ -253,3 +253,49 @@ func TestVaryIndexFullFileKeepsNewestHalf(t *testing.T) {
 	assert.True(t, newest)
 	assert.True(t, y.set(fmt.Sprintf("%032d", 99), spec))
 }
+
+// `caddy validate` provisions the module, often as root. It must not leave a file the
+// server's user cannot read, and an unreadable one must not disable persistence.
+func TestVaryIndexIsWrittenOnlyWhenLearning(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "cache")
+	require.NoError(t, os.MkdirAll(dir, 0o755))
+	key := strings.Repeat("a", 32)
+	spec := varySpec{Headers: []string{"Cf-Ipcountry"}}
+
+	openVaryIndex(dir, 0, zap.NewNop()).close()
+	assert.NoFileExists(t, dir+varyIndexSuffix)
+
+	require.NoError(t, os.WriteFile(dir+varyIndexSuffix, nil, 0o000))
+	x := openVaryIndex(dir, 0, zap.NewNop())
+	require.True(t, x.set(key, spec))
+	x.close()
+
+	y := openVaryIndex(dir, 0, zap.NewNop())
+	defer y.close()
+	_, ok := y.get(key)
+	assert.True(t, ok)
+}
+
+// During a reload the outgoing instance may write its first spec after the replacement
+// has opened the file. The replacement's specs must still reach the next instance.
+func TestVaryIndexSurvivesOutgoingInstanceWrite(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "cache")
+	require.NoError(t, os.MkdirAll(dir, 0o755))
+	key := func(c string) string { return strings.Repeat(c, 32) }
+	spec := varySpec{Headers: []string{"Cf-Ipcountry"}}
+
+	outgoing := openVaryIndex(dir, 0, zap.NewNop())
+	replacement := openVaryIndex(dir, 0, zap.NewNop())
+	require.True(t, replacement.set(key("a"), spec))
+	require.True(t, outgoing.set(key("b"), spec))
+	outgoing.close()
+	require.True(t, replacement.set(key("c"), spec))
+	replacement.close()
+
+	next := openVaryIndex(dir, 0, zap.NewNop())
+	defer next.close()
+	for _, c := range []string{"a", "c"} {
+		_, ok := next.get(key(c))
+		assert.True(t, ok, c)
+	}
+}

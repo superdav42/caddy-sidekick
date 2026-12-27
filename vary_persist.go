@@ -29,16 +29,22 @@ type varyRecord struct {
 // tier keeps varied pages for their whole TTL, but they can only be found through this
 // index, so losing it on every reload orphaned all of them.
 //
-// Specs are appended as they are learned and the file is compacted here. An outgoing
-// instance keeps appending while it drains; a record the new instance did not read is
-// learned again from the origin. Without a usable file the index works in memory only.
+// Opening only reads. `caddy validate` provisions the module too, often as root, and a
+// file it wrote would be unreadable for the server's own user. The file is compacted and
+// opened for appending when the first spec is learned, which only a serving instance does.
+//
+// An outgoing instance keeps appending while it drains; a record the new instance did not
+// read is learned again from the origin. Without a usable file the index works in memory.
 func openVaryIndex(cacheDir string, max int, logger *zap.Logger) *varyIndex {
 	x := newVaryIndex(max)
-	path := filepath.Clean(cacheDir) + varyIndexSuffix
+	x.logger = logger
+	x.path = filepath.Clean(cacheDir) + varyIndexSuffix
 
-	order, records, err := readVaryIndex(path)
-	if err != nil && !os.IsNotExist(err) {
-		logger.Warn("Vary index is not persistent", zap.String("path", path), zap.Error(err))
+	order, records, err := readVaryIndex(x.path)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			logger.Warn("Vary index could not be read; learning it again", zap.String("path", x.path), zap.Error(err))
+		}
 		return x
 	}
 
@@ -50,12 +56,7 @@ func openVaryIndex(cacheDir string, max int, logger *zap.Logger) *varyIndex {
 	for _, key := range order {
 		x.entries[key] = records[key]
 	}
-
-	if err := x.compact(path, order); err != nil {
-		logger.Warn("Vary index is not persistent", zap.String("path", path), zap.Error(err))
-		return x
-	}
-	x.logger = logger
+	x.order = order
 	return x
 }
 
@@ -117,16 +118,20 @@ func allValidTokens(list []string) bool {
 	return true
 }
 
-// compact replaces the file with the current entries and keeps it open for appending.
-func (x *varyIndex) compact(path string, order []string) error {
-	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
+// compact replaces the file with the loaded entries, oldest first, and keeps it open for
+// appending. Renaming also replaces a file this user cannot read. The caller holds x.mu.
+func (x *varyIndex) compact() error {
+	tmp, err := os.CreateTemp(filepath.Dir(x.path), filepath.Base(x.path)+".tmp-*")
 	if err != nil {
 		return err
 	}
 	w := bufio.NewWriter(tmp)
 	enc := json.NewEncoder(w)
-	for _, key := range order {
-		spec := x.entries[key]
+	for _, key := range x.order {
+		spec, ok := x.entries[key]
+		if !ok {
+			continue
+		}
 		if err = enc.Encode(varyRecord{Key: key, Headers: spec.Headers, Cookies: spec.Cookies}); err != nil {
 			break
 		}
@@ -135,7 +140,7 @@ func (x *varyIndex) compact(path string, order []string) error {
 		err = w.Flush()
 	}
 	if err == nil {
-		err = os.Rename(tmp.Name(), path)
+		err = os.Rename(tmp.Name(), x.path)
 	}
 	if err != nil {
 		_ = tmp.Close()
@@ -143,31 +148,68 @@ func (x *varyIndex) compact(path string, order []string) error {
 		return err
 	}
 	x.file = tmp
+	x.order = nil
 	return nil
 }
 
 // record appends one spec. The caller holds x.mu.
 func (x *varyIndex) record(base string, spec varySpec) {
-	if x.file == nil {
+	if x.path == "" {
 		return
 	}
-	line, err := json.Marshal(varyRecord{Key: base, Headers: spec.Headers, Cookies: spec.Cookies})
+	if x.file != nil && !x.ownsPath() {
+		// During a reload the outgoing instance can still learn a spec and put its own
+		// file in place. Write everything known here again instead of appending to a
+		// file nobody will read.
+		_ = x.file.Close()
+		x.file = nil
+		x.order = make([]string, 0, len(x.entries))
+		for key := range x.entries {
+			if key != base {
+				x.order = append(x.order, key)
+			}
+		}
+	}
+	var err error
+	if x.file == nil {
+		err = x.compact()
+	}
+	var line []byte
+	if err == nil {
+		line, err = json.Marshal(varyRecord{Key: base, Headers: spec.Headers, Cookies: spec.Cookies})
+	}
 	if err == nil {
 		_, err = x.file.Write(append(line, '\n'))
 	}
 	if err != nil {
-		x.logger.Warn("Vary index is no longer persistent", zap.Error(err))
+		x.logger.Warn("Vary index is not persistent", zap.String("path", x.path), zap.Error(err))
+		x.stopPersisting()
+	}
+}
+
+// ownsPath reports whether path is still the file this instance appends to.
+func (x *varyIndex) ownsPath() bool {
+	mine, err := x.file.Stat()
+	if err != nil {
+		return false
+	}
+	current, err := os.Stat(x.path)
+	return err == nil && os.SameFile(mine, current)
+}
+
+// stopPersisting leaves an in-memory index. The caller holds x.mu.
+func (x *varyIndex) stopPersisting() {
+	if x.file != nil {
 		_ = x.file.Close()
 		x.file = nil
 	}
+	x.path = ""
+	x.order = nil
 }
 
 // close stops persisting; lookups keep working for requests still in flight.
 func (x *varyIndex) close() {
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	if x.file != nil {
-		_ = x.file.Close()
-		x.file = nil
-	}
+	x.stopPersisting()
 }
