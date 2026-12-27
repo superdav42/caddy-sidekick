@@ -157,6 +157,19 @@ func (x *varyIndex) record(base string, spec varySpec) {
 	if x.path == "" {
 		return
 	}
+	if x.file != nil && !x.ownsPath() {
+		// During a reload the outgoing instance can still learn a spec and put its own
+		// file in place. Write everything known here again instead of appending to a
+		// file nobody will read.
+		_ = x.file.Close()
+		x.file = nil
+		x.order = make([]string, 0, len(x.entries))
+		for key := range x.entries {
+			if key != base {
+				x.order = append(x.order, key)
+			}
+		}
+	}
 	var err error
 	if x.file == nil {
 		err = x.compact()
@@ -172,6 +185,16 @@ func (x *varyIndex) record(base string, spec varySpec) {
 		x.logger.Warn("Vary index is not persistent", zap.String("path", x.path), zap.Error(err))
 		x.stopPersisting()
 	}
+}
+
+// ownsPath reports whether path is still the file this instance appends to.
+func (x *varyIndex) ownsPath() bool {
+	mine, err := x.file.Stat()
+	if err != nil {
+		return false
+	}
+	current, err := os.Stat(x.path)
+	return err == nil && os.SameFile(mine, current)
 }
 
 // stopPersisting leaves an in-memory index. The caller holds x.mu.
