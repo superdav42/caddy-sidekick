@@ -9,20 +9,28 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unique"
 
 	"go.uber.org/zap"
 )
 
-// DiskCacheItem represents an item stored in disk cache
+// DiskCacheItem is one entry of the in-memory disk index.
+//
+// The index covers every entry on disk, often hundreds of thousands, so it holds only
+// what eviction and purges need. Response headers alone can be over a kilobyte per page;
+// a hit reads them from the entry's metadata.json.
 type DiskCacheItem struct {
-	*Metadata
-	Path string // File path on disk
-	Size int64  // Size in bytes
-	// AccessTime is when the entry was added to (or loaded into) the index. It is
-	// not refreshed on read — see DiskCache.Get. Eviction recency is tracked by the
-	// LRU list, not by this field.
-	AccessTime time.Time
-	ModTime    time.Time // Last modification time
+	URLPath string // Original request path
+	Host    string // See Metadata.Host
+	Size    int64  // Bytes on disk
+}
+
+func newDiskCacheItem(md *Metadata, size int64) *DiskCacheItem {
+	return &DiskCacheItem{
+		URLPath: strings.Clone(md.Path),
+		Host:    unique.Make(md.Host).Value(), // few hosts, many entries
+		Size:    size,
+	}
 }
 
 // DiskCache wraps the generic LRU cache with disk-specific functionality
@@ -71,12 +79,14 @@ func (dc *DiskCache) Get(key string) (*DiskCacheItem, error) {
 		return nil, ErrCacheNotFound
 	}
 
-	// Deliberately does NOT stamp AccessTime here. Storage.Get holds only a read
-	// lock, so concurrent readers of the same key would all write that field at
-	// once — a data race, and one the race detector flags under concurrent range
-	// requests. Nothing reads AccessTime: recency for eviction comes from the LRU
-	// list, which lru.Get above has already updated under its own lock.
+	// Items are shared between concurrent readers and never modified. Recency for
+	// eviction is the LRU list, which lru.Get above updated under its own lock.
 	return *item, nil
+}
+
+// entryDir returns the directory holding an entry's files.
+func (dc *DiskCache) entryDir(key string) string {
+	return filepath.Join(dc.basePath, key)
 }
 
 // Peek returns an indexed item without touching its LRU position.
@@ -132,14 +142,14 @@ func (dc *DiskCache) Delete(key string) error {
 
 	// Remove actual files
 	dc.fileMu.Lock()
-	err := os.RemoveAll((*item).Path)
+	err := os.RemoveAll(dc.entryDir(key))
 	dc.fileMu.Unlock()
 
 	if err != nil && !os.IsNotExist(err) {
 		if dc.logger != nil {
 			dc.logger.Error("Failed to delete cache files",
 				zap.String("key", key),
-				zap.String("path", (*item).Path),
+				zap.String("path", dc.entryDir(key)),
 				zap.Error(err))
 		}
 		return err
@@ -261,7 +271,11 @@ func (dc *DiskCache) LoadIndex() error {
 	cleanBasePath := filepath.Clean(dc.basePath)
 
 	// Use goroutines for parallel loading
-	entriesChan := make(chan *DiskCacheItem, 100)
+	type loadedEntry struct {
+		key  string
+		item *DiskCacheItem
+	}
+	entriesChan := make(chan loadedEntry, 100)
 	var wg sync.WaitGroup
 
 	// Worker pool to process directories
@@ -275,7 +289,7 @@ func (dc *DiskCache) LoadIndex() error {
 			defer wg.Done()
 			for dirPath := range dirChan {
 				if item := dc.loadCacheEntry(dirPath); item != nil {
-					entriesChan <- item
+					entriesChan <- loadedEntry{filepath.Base(dirPath), item}
 				}
 			}
 		}()
@@ -317,16 +331,18 @@ func (dc *DiskCache) LoadIndex() error {
 	// Collect and add all entries
 	totalSize := int64(0)
 	itemCount := 0
-	for item := range entriesChan {
-		key := filepath.Base(item.Path)
-		dc.lru.Put(key, item, int(item.Size))
-		totalSize += item.Size
+	for e := range entriesChan {
+		totalSize += e.item.Size
 		itemCount++
+		// Requests are served while the index loads. An entry they already stored is
+		// newer than what was read here, and is already counted.
+		if _, exists := dc.lru.Peek(e.key); exists {
+			continue
+		}
+		dc.lru.Put(e.key, e.item, int(e.item.Size))
+		dc.diskUsage.Add(e.item.Size)
+		dc.diskItemCount.Add(1)
 	}
-
-	// Update stats
-	dc.diskUsage.Store(totalSize)
-	dc.diskItemCount.Store(int64(itemCount))
 
 	if dc.logger != nil {
 		dc.logger.Info("Disk cache index loaded",
@@ -340,8 +356,7 @@ func (dc *DiskCache) LoadIndex() error {
 
 // loadCacheEntry loads a single cache entry from disk
 func (dc *DiskCache) loadCacheEntry(dirPath string) *DiskCacheItem {
-	info, err := os.Stat(dirPath)
-	if err != nil {
+	if _, err := os.Stat(dirPath); err != nil {
 		return nil
 	}
 
@@ -357,19 +372,9 @@ func (dc *DiskCache) loadCacheEntry(dirPath string) *DiskCacheItem {
 	// Load metadata if available
 	metadataPath := filepath.Join(dirPath, "metadata.json")
 	metadata := &Metadata{}
-	accessTime := info.ModTime() // Default to mod time
+	_ = metadata.LoadFromFile(metadataPath)
 
-	if err := metadata.LoadFromFile(metadataPath); err == nil && metadata.Timestamp > 0 {
-		accessTime = time.Unix(metadata.Timestamp, 0)
-	}
-
-	return &DiskCacheItem{
-		Metadata:   metadata,
-		Path:       dirPath,
-		Size:       size,
-		AccessTime: accessTime,
-		ModTime:    info.ModTime(),
-	}
+	return newDiskCacheItem(metadata, size)
 }
 
 // storeData stores data to disk with compression

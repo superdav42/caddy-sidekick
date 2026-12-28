@@ -301,7 +301,7 @@ func (s *Storage) Get(key string) ([]byte, *Metadata, error) {
 		item, err := diskCache.Get(key)
 		if err == nil && item != nil {
 			// Read the actual data from disk
-			data, md, err := s.readDiskCacheData(key, item.Path)
+			data, md, err := s.readDiskCacheData(key, diskCache.entryDir(key))
 			if err == nil {
 				if s.logger != nil {
 					s.logger.Debug("Cache hit (disk)",
@@ -329,6 +329,10 @@ func (s *Storage) Get(key string) ([]byte, *Metadata, error) {
 				// Clean up expired entry
 				_ = diskCache.Delete(key)
 				return nil, nil, err
+			}
+			// Files removed behind the cache's back: forget the entry.
+			if errors.Is(err, os.ErrNotExist) {
+				_ = diskCache.Delete(key)
 			}
 			// Log other errors but continue
 			if s.logger != nil {
@@ -391,15 +395,18 @@ func (s *Storage) GetReader(key string) (io.ReadSeekCloser, *Metadata, int64, er
 		return nil, nil, 0, ErrCacheNotFound
 	}
 
-	item, err := diskCache.Get(key)
-	if err != nil || item == nil {
+	if item, err := diskCache.Get(key); err != nil || item == nil {
 		metrics := GetMetrics()
 		metrics.RecordCacheOperation("get", "miss", "default")
 		return nil, nil, 0, ErrCacheNotFound
 	}
 
+	entryDir := diskCache.entryDir(key)
 	md := &Metadata{}
-	if err := md.LoadFromFile(filepath.Join(item.Path, "metadata.json")); err != nil {
+	if err := md.LoadFromFile(filepath.Join(entryDir, "metadata.json")); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			_ = diskCache.Delete(key)
+		}
 		return nil, nil, 0, fmt.Errorf("failed to load metadata: %w", err)
 	}
 
@@ -424,7 +431,7 @@ func (s *Storage) GetReader(key string) (io.ReadSeekCloser, *Metadata, int64, er
 	// response already in flight completes correctly even if the entry is evicted
 	// mid-stream.
 	s.fileMu.RLock()
-	f, err := os.Open(filepath.Join(item.Path, "data"))
+	f, err := os.Open(filepath.Join(entryDir, "data"))
 	s.fileMu.RUnlock()
 	if err != nil {
 		return nil, nil, 0, fmt.Errorf("failed to open data file: %w", err)
@@ -609,13 +616,7 @@ func (s *Storage) writeToDisk(key string, metadata *Metadata, data []byte) (bool
 	})
 
 	// Create disk cache item
-	item := &DiskCacheItem{
-		Metadata:   metadata,
-		Path:       cacheDir,
-		Size:       actualSize,
-		AccessTime: time.Now(),
-		ModTime:    time.Now(),
-	}
+	item := newDiskCacheItem(metadata, actualSize)
 
 	// Add to disk cache
 	if err := diskCache.Put(key, item); err != nil {
@@ -860,6 +861,56 @@ func (s *Storage) removeFlushTrashAsync() {
 			}
 		}
 	}()
+}
+
+// keysMatching returns the keys of entries in any tier whose stored path and host match.
+// It does not reorder the LRU, so a purge scan never makes entries look recently used.
+func (s *Storage) keysMatching(match func(path, host string) bool) []string {
+	found := make(map[string]struct{})
+	if memCache := s.GetMemCache(); memCache != nil {
+		memCache.Range(func(key string, item *MemoryCacheItem) bool {
+			if item != nil && item.Metadata != nil && match(item.Metadata.Path, item.Host) {
+				found[key] = struct{}{}
+			}
+			return true
+		})
+	}
+
+	// Entries that have left memory but are not on disk yet: purging one cancels its
+	// queued write.
+	if s.writeThrough {
+		s.pendingMu.Lock()
+		for key, item := range s.pending {
+			if item != nil && item.Metadata != nil && match(item.Metadata.Path, item.Host) {
+				found[key] = struct{}{}
+			}
+		}
+		s.pendingMu.Unlock()
+	}
+
+	if diskCache := s.GetDiskCache(); diskCache != nil {
+		var unnamed []string // no path in the index
+		diskCache.lru.Range(func(key string, item *DiskCacheItem) bool {
+			if item.URLPath == "" {
+				unnamed = append(unnamed, key)
+			} else if match(item.URLPath, item.Host) {
+				found[key] = struct{}{}
+			}
+			return true
+		})
+		for _, key := range unnamed {
+			md := &Metadata{}
+			if md.LoadFromFile(filepath.Join(diskCache.entryDir(key), "metadata.json")) == nil && match(md.Path, md.Host) {
+				found[key] = struct{}{}
+			}
+		}
+	}
+
+	keys := make([]string, 0, len(found))
+	for key := range found {
+		keys = append(keys, key)
+	}
+	return keys
 }
 
 func (s *Storage) List() map[string][]string {
