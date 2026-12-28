@@ -155,6 +155,9 @@ type Sidekick struct {
 	VaryIndexMax int `json:"vary_index_max,omitempty"`
 	varyIdx      *varyIndex
 
+	// sharedKey identifies the sharedCache this handler holds a reference to.
+	sharedKey *sharedCacheKey
+
 	pathRx           *regexp.Regexp
 	staticAssetRx    *regexp.Regexp
 	bypassDebugQuery string // Internal field for debug query bypass
@@ -766,9 +769,6 @@ const (
 
 func (s *Sidekick) Provision(ctx caddy.Context) error {
 	s.logger = ctx.Logger(s)
-	s.syncHandler = &SyncHandler{
-		inFlight: make(map[string]*inflightFill),
-	}
 
 	// Validate mutually exclusive options
 	if s.CacheMemoryMaxSize != 0 && s.CacheMemoryMaxPercent != 0 {
@@ -1122,9 +1122,6 @@ func (s *Sidekick) Provision(ctx caddy.Context) error {
 		enabled := true
 		s.VaryCDNNoStore = &enabled
 	}
-	if *s.RespectVary {
-		s.varyIdx = openVaryIndex(s.CacheDir, s.VaryIndexMax, s.logger)
-	}
 
 	// A fill larger than what the cache would ever accept is wasted work, so the
 	// disk item ceiling is the natural default.
@@ -1172,7 +1169,6 @@ func (s *Sidekick) Provision(ctx caddy.Context) error {
 	if s.MissCollapsePassTTL == 0 {
 		s.MissCollapsePassTTL = caddy.Duration(DefaultMissCollapsePassTTL)
 	}
-	s.passMarks = newPassMarker(DefaultPassMarkerMax)
 
 	// Two-tier write-through: disabled unless explicitly enabled.
 	if s.CacheDiskWriteThrough == nil {
@@ -1455,15 +1451,21 @@ func (s *Sidekick) Provision(ctx caddy.Context) error {
 		}
 	}
 
-	s.Storage = NewStorage(s.CacheDir, s.CacheTTL, int(s.CacheMemoryItemMaxSize), memMaxSize, memMaxCount,
-		int(s.CacheDiskItemMaxSize), diskMaxSize, diskMaxCount, s.logger)
-	s.Storage.SetCompressMaxSize(int(s.CompressMaxSize))
-	if *s.CacheDiskWriteThrough {
-		if diskMaxSize == 0 || diskMaxCount == 0 {
-			s.logger.Warn("cache_disk_write_through has no effect while the disk tier is disabled")
-		} else {
-			s.Storage.SetWriteThrough(true, DefaultPersistConcurrency)
+	writeThrough := *s.CacheDiskWriteThrough
+	if writeThrough && (diskMaxSize == 0 || diskMaxCount == 0) {
+		s.logger.Warn("cache_disk_write_through has no effect while the disk tier is disabled")
+		writeThrough = false
+	}
+	if err := s.acquireSharedCache(func(logger *zap.Logger) *Storage {
+		storage := NewStorage(s.CacheDir, s.CacheTTL, int(s.CacheMemoryItemMaxSize), memMaxSize, memMaxCount,
+			int(s.CacheDiskItemMaxSize), diskMaxSize, diskMaxCount, logger)
+		storage.SetCompressMaxSize(int(s.CompressMaxSize))
+		if writeThrough {
+			storage.SetWriteThrough(true, DefaultPersistConcurrency)
 		}
+		return storage
+	}); err != nil {
+		return fmt.Errorf("opening cache: %w", err)
 	}
 	s.logger.Debug("Compression ceiling configured",
 		zap.String("compress_max_size", humanizeBytes(s.CompressMaxSize)))
@@ -1996,13 +1998,9 @@ func (s *Sidekick) handlePurgeRequest(w http.ResponseWriter, r *http.Request, st
 		}
 	}
 
-	// Use write lock for purge operations
-	s.syncHandler.cacheMu.Lock()
-	defer s.syncHandler.cacheMu.Unlock()
-
 	// "/*" matches every stored entry (each one records a path starting with "/"),
 	// so it is a full flush. Doing it as one would otherwise mean a metadata scan
-	// and a per-entry delete across the whole cache, under this lock.
+	// and a per-entry delete across the whole cache.
 	purgeHost := normalizePurgeHost(purgeRequest.Host)
 	purgeAll := len(purgeRequest.Paths) == 0
 	for _, p := range purgeRequest.Paths {
@@ -2022,149 +2020,28 @@ func (s *Sidekick) handlePurgeRequest(w http.ResponseWriter, r *http.Request, st
 	// If no paths specified or empty body, purge everything
 	if purgeAll {
 		s.logger.Debug("sidekick - purge all cache")
+		// Hits wait for a flush: one reading from disk could otherwise put its entry
+		// back into the emptied memory tier. Path purges below need no such lock, since
+		// Storage locks each key.
+		s.syncHandler.cacheMu.Lock()
 		err := storage.Flush()
+		s.syncHandler.cacheMu.Unlock()
 		if err != nil {
 			s.logger.Error("Error flushing cache", zap.Error(err))
 			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 			return nil
 		}
 	} else {
-		// Purge specific paths by checking metadata
-		for _, path := range purgeRequest.Paths {
-			s.logger.Debug("sidekick - purge specific path", zap.String("path", path))
-
-			// Get all cache keys. With a write-through disk tier most keys are in
-			// both lists, so dedupe before checking each one.
-			cacheList := storage.List()
-			allKeys := dedupeKeys(cacheList["mem"], cacheList["disk"], cacheList["pending"])
-
-			s.logger.Debug("sidekick - total cache keys",
-				zap.Int("memory_keys", len(cacheList["mem"])),
-				zap.Int("disk_keys", len(cacheList["disk"])),
-				zap.Int("total_keys", len(allKeys)))
-
-			purgedCount := 0
-			keysToPurge := []string{}
-
-			// Handle wildcard patterns
-			var pathMatcher func(string) bool
-			if strings.Contains(path, "*") {
-				// Convert wildcard pattern to regex
-				pattern := regexp.QuoteMeta(path)
-				pattern = strings.ReplaceAll(pattern, "\\*", ".*")
-				re, err := regexp.Compile("^" + pattern + "$")
-				if err != nil {
-					s.logger.Error("Invalid wildcard pattern", zap.String("pattern", path), zap.Error(err))
-					continue
-				}
-				pathMatcher = func(p string) bool {
-					return re.MatchString(p)
-				}
-			} else {
-				// Exact path match
-				pathMatcher = func(p string) bool {
-					return p == path
-				}
+		matches := s.purgeMatcher(purgeRequest.Paths, purgeHost)
+		keys := storage.keysMatching(matches)
+		s.logger.Debug("sidekick - purge paths",
+			zap.Strings("paths", purgeRequest.Paths),
+			zap.String("host", purgeHost),
+			zap.Int("matched_keys", len(keys)))
+		for _, key := range keys {
+			if err := storage.Purge(key); err != nil {
+				s.logger.Error("sidekick - failed to purge key", zap.String("key", key), zap.Error(err))
 			}
-
-			// Check each cached item's metadata
-			for _, key := range allKeys {
-				// Get metadata without loading the full content
-				var meta *Metadata
-
-				// Check memory cache first. Peek, not Get: a purge scan must not
-				// reorder the LRU and make every entry look recently used.
-				memCache := storage.GetMemCache()
-				if memCache != nil {
-					if cacheItem, ok := memCache.Peek(key); ok && cacheItem != nil && (*cacheItem).Metadata != nil {
-						meta = (*cacheItem).Metadata
-						s.logger.Debug("sidekick - found metadata in memory",
-							zap.String("key", key),
-							zap.String("path", meta.Path))
-					}
-				}
-
-				// Then the disk index, which already holds each entry's path in
-				// memory (recorded at store time and by LoadIndex). Reading
-				// metadata.json per key is only the fallback for entries without
-				// one; doing it for every disk key made a single-path purge read
-				// the whole cache from disk.
-				// A queued write-through entry that has left memory but is not
-				// on disk yet: purging it cancels the queued write.
-				if meta == nil {
-					meta = storage.PendingMetadata(key)
-				}
-
-				if meta == nil {
-					if diskCache := storage.GetDiskCache(); diskCache != nil {
-						if item, ok := diskCache.Peek(key); ok && item.Metadata != nil && item.Metadata.Path != "" {
-							meta = item.Metadata
-						}
-					}
-				}
-
-				if meta == nil {
-					diskCache := storage.GetDiskCache()
-					if diskCache != nil {
-						if item, ok := diskCache.Peek(key); ok {
-							// Load just the metadata
-							metaPath := filepath.Join(item.Path, "metadata.json")
-							tempMeta := &Metadata{}
-							if err := tempMeta.LoadFromFile(metaPath); err == nil {
-								meta = tempMeta
-								s.logger.Debug("sidekick - found metadata on disk",
-									zap.String("key", key),
-									zap.String("path", meta.Path),
-									zap.String("metaPath", metaPath))
-							} else {
-								s.logger.Debug("sidekick - failed to load metadata from disk",
-									zap.String("key", key),
-									zap.String("metaPath", metaPath),
-									zap.Error(err))
-							}
-						}
-					}
-				}
-
-				// Check if this entry's path matches
-				if meta != nil {
-					s.logger.Debug("sidekick - checking path match",
-						zap.String("key", key),
-						zap.String("metaPath", meta.Path),
-						zap.String("targetPath", path),
-						zap.Bool("hasPath", meta.Path != ""),
-						zap.Bool("matches", meta.Path != "" && pathMatcher(meta.Path)))
-
-					if meta.Path != "" && pathMatcher(meta.Path) && purgeHostMatches(purgeHost, meta.Host) {
-						keysToPurge = append(keysToPurge, key)
-						s.logger.Debug("sidekick - will purge key", zap.String("key", key))
-					}
-				} else {
-					s.logger.Debug("sidekick - no metadata found for key", zap.String("key", key))
-				}
-			}
-
-			// Purge all matching keys
-			s.logger.Debug("sidekick - keys to purge",
-				zap.String("path", path),
-				zap.Int("count", len(keysToPurge)),
-				zap.Strings("keys", keysToPurge))
-
-			for _, key := range keysToPurge {
-				if err := storage.Purge(key); err == nil {
-					purgedCount++
-					s.logger.Debug("sidekick - successfully purged key", zap.String("key", key))
-				} else {
-					s.logger.Error("sidekick - failed to purge key",
-						zap.String("key", key),
-						zap.Error(err))
-				}
-			}
-
-			s.logger.Debug("sidekick - purge complete",
-				zap.String("path", path),
-				zap.Int("purged_count", purgedCount),
-				zap.Int("target_count", len(keysToPurge)))
 		}
 	}
 
@@ -2175,32 +2052,46 @@ func (s *Sidekick) handlePurgeRequest(w http.ResponseWriter, r *http.Request, st
 	return nil
 }
 
+// purgeMatcher returns a test for whether an entry stored for a path and host is covered
+// by a purge of paths, where "*" in a path matches anything, scoped to purgeHost.
+func (s *Sidekick) purgeMatcher(paths []string, purgeHost string) func(path, host string) bool {
+	exact := make(map[string]struct{}, len(paths))
+	var patterns []*regexp.Regexp
+	for _, path := range paths {
+		if !strings.Contains(path, "*") {
+			exact[path] = struct{}{}
+			continue
+		}
+		pattern := strings.ReplaceAll(regexp.QuoteMeta(path), "\\*", ".*")
+		re, err := regexp.Compile("^" + pattern + "$")
+		if err != nil {
+			s.logger.Error("Invalid wildcard pattern", zap.String("pattern", path), zap.Error(err))
+			continue
+		}
+		patterns = append(patterns, re)
+	}
+	return func(path, host string) bool {
+		if path == "" || !purgeHostMatches(purgeHost, host) {
+			return false
+		}
+		if _, ok := exact[path]; ok {
+			return true
+		}
+		for _, re := range patterns {
+			if re.MatchString(path) {
+				return true
+			}
+		}
+		return false
+	}
+}
+
 // purgeHostMatches reports whether an entry stored for entryHost is covered by a
 // purge scoped to purgeHost. An unscoped purge covers every entry; an entry with
 // no recorded host (stored before hosts were recorded) is covered by every purge,
 // so a scoped purge can never leave stale content behind.
 func purgeHostMatches(purgeHost, entryHost string) bool {
 	return purgeHost == "" || entryHost == "" || entryHost == purgeHost
-}
-
-// dedupeKeys concatenates key lists, dropping repeats while keeping first-seen order.
-func dedupeKeys(lists ...[]string) []string {
-	n := 0
-	for _, l := range lists {
-		n += len(l)
-	}
-	seen := make(map[string]struct{}, n)
-	out := make([]string, 0, n)
-	for _, l := range lists {
-		for _, k := range l {
-			if _, ok := seen[k]; ok {
-				continue
-			}
-			seen[k] = struct{}{}
-			out = append(out, k)
-		}
-	}
-	return out
 }
 
 // shouldBypass reports whether a request skips the cache, and WHY.
@@ -3090,10 +2981,7 @@ func (s *Sidekick) Cleanup() error {
 	if s.logger != nil {
 		s.logger.Debug("Sidekick cleanup called")
 	}
-	if s.varyIdx != nil {
-		s.varyIdx.close()
-	}
-	return nil
+	return s.releaseSharedCache()
 }
 
 // Interface guard

@@ -215,15 +215,24 @@ func (c *MemoryCache[K, V]) LoadOrCompute(key K, valueFn func() (V, int, bool)) 
 // may reflect any mapping for that key from any point during the
 // Range call.
 func (c *MemoryCache[K, V]) Range(f func(key K, value V) bool) {
+	type pair struct {
+		key   K
+		value V
+	}
+	// Copy first: the index can hold hundreds of thousands of entries, and every hit
+	// needs the write lock to update the LRU order.
 	c.mu.RLock()
-	defer c.mu.RUnlock()
-
+	pairs := make([]pair, 0, len(c.cache))
 	for k, elem := range c.cache {
-		valEntry := elem.Value.(*entry[K, V])
-		if valEntry.value != nil {
-			if !f(k, *valEntry.value) {
-				return
-			}
+		if v := elem.Value.(*entry[K, V]).value; v != nil {
+			pairs = append(pairs, pair{k, *v})
+		}
+	}
+	c.mu.RUnlock()
+
+	for _, p := range pairs {
+		if !f(p.key, p.value) {
+			return
 		}
 	}
 }
