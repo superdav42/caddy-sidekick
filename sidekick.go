@@ -129,6 +129,18 @@ type Sidekick struct {
 	MissCollapsePassTTL caddy.Duration `json:"miss_collapse_pass_ttl,omitempty"`
 	passMarks           *passMarker
 
+	// UpstreamLifetime lets a response shorten its own entry's lifetime with
+	// Cache-Control: s-maxage=N (or, with "public", max-age=N). The entry then
+	// expires after min(N, cache_ttl) seconds; cache_ttl stays the ceiling. A
+	// response that names no usable lifetime keeps cache_ttl. Off by default so
+	// an existing route keeps its behaviour until someone opts in.
+	UpstreamLifetime *bool `json:"upstream_lifetime,omitempty"`
+	// UpstreamLifetimeFloor is the smallest lifetime (seconds) an upstream may
+	// ask for. A response asking for less is not stored (BYPASS), so a plugin
+	// cannot turn the cache into a pass-through that still costs a store per
+	// request. Zero means DefaultUpstreamLifetimeFloor.
+	UpstreamLifetimeFloor int `json:"upstream_lifetime_floor,omitempty"`
+
 	// Cache key configuration
 	CacheKeyHeaders []string `json:"cache_key_headers,omitempty"`
 	// CacheKeyQueries lists the query parameters that vary the cache key; a trailing
@@ -572,6 +584,20 @@ func (s *Sidekick) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 					return d.Errf("miss_collapse_pass_ttl must not be negative")
 				}
 				s.MissCollapsePassTTL = caddy.Duration(dur)
+
+			case "upstream_lifetime":
+				b, err := strconv.ParseBool(value)
+				if err != nil {
+					return d.Errf("upstream_lifetime must be true or false")
+				}
+				s.UpstreamLifetime = &b
+
+			case "upstream_lifetime_floor":
+				n, err := strconv.Atoi(value)
+				if err != nil || n <= 0 {
+					return d.Errf("upstream_lifetime_floor must be a positive number of seconds")
+				}
+				s.UpstreamLifetimeFloor = n
 
 			case "cache_memory_stream_to_disk_size":
 				size, err := parseSize(value)
@@ -1170,6 +1196,15 @@ func (s *Sidekick) Provision(ctx caddy.Context) error {
 		s.MissCollapsePassTTL = caddy.Duration(DefaultMissCollapsePassTTL)
 	}
 
+	// Upstream-requested entry lifetime: disabled unless explicitly enabled.
+	if s.UpstreamLifetime == nil {
+		enabled := false
+		s.UpstreamLifetime = &enabled
+	}
+	if s.UpstreamLifetimeFloor <= 0 {
+		s.UpstreamLifetimeFloor = DefaultUpstreamLifetimeFloor
+	}
+
 	// Two-tier write-through: disabled unless explicitly enabled.
 	if s.CacheDiskWriteThrough == nil {
 		enabled := false
@@ -1185,7 +1220,9 @@ func (s *Sidekick) Provision(ctx caddy.Context) error {
 		zap.Duration("miss_collapse_wait", time.Duration(s.MissCollapseWait)),
 		zap.Int("miss_collapse_max_waiters", s.MissCollapseMaxWaiters),
 		zap.Duration("miss_collapse_pass_ttl", time.Duration(s.MissCollapsePassTTL)),
-		zap.Bool("cache_disk_write_through", *s.CacheDiskWriteThrough))
+		zap.Bool("cache_disk_write_through", *s.CacheDiskWriteThrough),
+		zap.Bool("upstream_lifetime", s.upstreamLifetimeEnabled()),
+		zap.Int("upstream_lifetime_floor", s.UpstreamLifetimeFloor))
 
 	// Load WP mu-plugin configuration
 	// If not set by Caddyfile (which sets defaults in UnmarshalCaddyfile), set defaults
@@ -2899,7 +2936,8 @@ func (s *Sidekick) applyDownstreamCacheHeaders(hdr http.Header, dims keyDims, st
 			ageSeconds = 0
 		}
 
-		remainingTTL := int64(s.CacheTTL) - ageSeconds
+		// An entry that asked for a shorter lifetime advertises what is left of it.
+		remainingTTL := int64(cacheMeta.effectiveTTL(s.CacheTTL)) - ageSeconds
 		if remainingTTL < 0 {
 			remainingTTL = 0
 		}

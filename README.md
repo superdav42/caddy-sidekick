@@ -679,6 +679,34 @@ rules apply, plus:
 
 Outcomes are counted in `caddy_sidekick_miss_collapse_total{outcome}`.
 
+## Per-Entry Lifetime From the Origin
+
+`cache_ttl` is one value for the whole route. A page whose content depends on the clock
+(a timetable, an "open now" notice, a countdown) needs a shorter life than the rest.
+With `upstream_lifetime true` (default `false`) the origin can ask for one:
+
+```caddyfile
+sidekick {
+    cache_ttl 604800
+    upstream_lifetime true
+    upstream_lifetime_floor 30   # seconds, default 30
+}
+```
+
+- `Cache-Control: public, s-maxage=300` stores the entry for `min(300, cache_ttl)`
+  seconds. `max-age=N` is read only together with `public` (a bare `max-age` describes the
+  browser's copy); `s-maxage` is preferred when both are present, the smallest of repeated
+  values is used, and a missing, malformed or negative number leaves `cache_ttl` in force.
+- `cache_ttl` stays the ceiling: a larger lifetime never extends an entry.
+- A lifetime below `upstream_lifetime_floor` is not stored (`BYPASS`), so a plugin cannot
+  turn the cache into a pass-through that still pays for a store on every request.
+- The refusals are unchanged (`private`, `no-store`, `Set-Cookie`, `Vary` handling,
+  status and size limits). The origin's `Cache-Control` is input to the cache only; the
+  downstream headers are still chosen by Sidekick.
+- Each cache entry (and each encoding variant) carries its own lifetime in its metadata
+  (`"l"`), in memory and on disk. Entries written before the directive was enabled have
+  none and keep `cache_ttl`.
+
 ## Two-Tier Cache
 
 By default an entry that fits `cache_memory_item_max_size` is stored in memory only, and
