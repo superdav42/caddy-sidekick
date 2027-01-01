@@ -152,6 +152,10 @@ type ResponseWriter struct {
 	// can be scoped to one site when several hosts share a cache.
 	origHost string
 
+	// entryLifetime is the per-entry lifetime (seconds) the origin asked for under
+	// upstream_lifetime, recorded in the entry's metadata. Zero: cache_ttl applies.
+	entryLifetime int
+
 	// -1 means header not send yet
 	status int32
 
@@ -279,6 +283,7 @@ func (r *ResponseWriter) Close() error {
 				return
 			}
 			meta.Host = r.origHost
+			meta.Lifetime = r.entryLifetime
 
 			// Debug logging for caching
 			contentEncoding := hdr.Get("Content-Encoding")
@@ -381,6 +386,23 @@ func (r *ResponseWriter) WriteHeader(status int) {
 			r.originUncacheable = statusCacheable
 			r.Debug("Bypass caching because the origin marked the response uncacheable",
 				zap.String("cache_control", cc))
+		}
+	}
+
+	// upstream_lifetime: the origin may ask for a shorter life for this entry. Below
+	// the floor the response is not stored, so a plugin cannot make the cache a
+	// pass-through that still pays for a store on every request. The downstream
+	// Cache-Control is still chosen by applyDownstreamCacheHeaders, never copied.
+	if !bypass {
+		lifetime, belowFloor := r.sidekick.entryLifetime(hdr)
+		if belowFloor {
+			bypass = true
+			r.originUncacheable = statusCacheable
+			r.Debug("Bypass caching because the origin asked for a lifetime below the floor",
+				zap.String("cache_control", hdr.Get("Cache-Control")),
+				zap.Int("floor", r.sidekick.UpstreamLifetimeFloor))
+		} else {
+			r.entryLifetime = lifetime
 		}
 	}
 

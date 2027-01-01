@@ -92,6 +92,11 @@ type Metadata struct {
 	// stored for. Host-scoped purges match on it; entries stored before it was
 	// recorded have no host and match every host-scoped purge (fail safe).
 	Host string `json:"o,omitempty"`
+	// Lifetime is the number of seconds this entry may be served, when the origin
+	// asked for less than the route's cache_ttl (upstream_lifetime). Zero means
+	// the route's cache_ttl applies. Entries written before the field existed
+	// decode to zero and keep their old expiry.
+	Lifetime int `json:"l,omitempty"`
 
 	contentEncoding string
 }

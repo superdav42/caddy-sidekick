@@ -268,7 +268,7 @@ func (s *Storage) Get(key string) ([]byte, *Metadata, error) {
 	if memCache != nil {
 		if cacheItem, ok := memCache.Get(key); ok && cacheItem != nil && (*cacheItem).Metadata != nil {
 			// Check TTL
-			if s.isExpired((*cacheItem).Timestamp) {
+			if s.isExpired((*cacheItem).Metadata) {
 				s.purgeAsync(key)
 				return nil, nil, ErrCacheExpired
 			}
@@ -289,7 +289,7 @@ func (s *Storage) Get(key string) ([]byte, *Metadata, error) {
 	// Two-tier: evicted from memory while its disk write is still queued. This
 	// is the newest store for the key, so it must be checked before disk, which
 	// may still hold an older version.
-	if item := s.pendingItem(key); item != nil && item.Metadata != nil && !s.isExpired(item.Timestamp) {
+	if item := s.pendingItem(key); item != nil && item.Metadata != nil && !s.isExpired(item.Metadata) {
 		metrics := GetMetrics()
 		metrics.RecordCacheOperation("get", "hit", "memory")
 		return item.value.Bytes(), item.Metadata, nil
@@ -370,7 +370,7 @@ func (s *Storage) GetReader(key string) (io.ReadSeekCloser, *Metadata, int64, er
 	memCache := s.GetMemCache()
 	if memCache != nil {
 		if cacheItem, ok := memCache.Get(key); ok && cacheItem != nil && (*cacheItem).Metadata != nil {
-			if s.isExpired((*cacheItem).Timestamp) {
+			if s.isExpired((*cacheItem).Metadata) {
 				s.purgeAsync(key)
 				return nil, nil, 0, ErrCacheExpired
 			}
@@ -384,7 +384,7 @@ func (s *Storage) GetReader(key string) (io.ReadSeekCloser, *Metadata, int64, er
 	}
 
 	// Queued write-through entry: newer than anything on disk (see Get).
-	if item := s.pendingItem(key); item != nil && item.Metadata != nil && !s.isExpired(item.Timestamp) {
+	if item := s.pendingItem(key); item != nil && item.Metadata != nil && !s.isExpired(item.Metadata) {
 		data := item.value.Bytes()
 		GetMetrics().RecordCacheOperation("get", "hit", "memory")
 		return nopSeekCloser{bytes.NewReader(data)}, item.Metadata, int64(len(data)), nil
@@ -410,7 +410,7 @@ func (s *Storage) GetReader(key string) (io.ReadSeekCloser, *Metadata, int64, er
 		return nil, nil, 0, fmt.Errorf("failed to load metadata: %w", err)
 	}
 
-	if s.isExpired(md.Timestamp) {
+	if s.isExpired(md) {
 		_ = diskCache.Delete(key)
 		return nil, nil, 0, ErrCacheExpired
 	}
@@ -465,11 +465,18 @@ func (s *Storage) GetReader(key string) (io.ReadSeekCloser, *Metadata, int64, er
 // used time.Since — which made expiry differ by up to a second depending on which
 // tier an entry happened to land in. This is the disk path's (more precise) rule,
 // now applied to both.
-func (s *Storage) isExpired(ts int64) bool {
-	if s.ttl <= 0 || ts <= 0 {
+//
+// The limit is the entry's own Lifetime when it asked for less than the route's
+// ttl (upstream_lifetime), otherwise ttl.
+func (s *Storage) isExpired(md *Metadata) bool {
+	if md == nil || md.Timestamp <= 0 {
 		return false
 	}
-	return time.Since(time.Unix(ts, 0)) > time.Duration(s.ttl)*time.Second
+	ttl := md.effectiveTTL(s.ttl)
+	if ttl <= 0 {
+		return false
+	}
+	return time.Since(time.Unix(md.Timestamp, 0)) > time.Duration(ttl)*time.Second
 }
 
 // purgeAsync removes an entry in the background, used when a read discovers it has

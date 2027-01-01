@@ -441,7 +441,7 @@ func (s *Storage) readDiskCacheData(key string, cacheDir string) ([]byte, *Metad
 	}
 
 	// Check TTL
-	if s.isExpired(md.Timestamp) {
+	if s.isExpired(md) {
 		s.purgeAsync(key)
 		return nil, nil, ErrCacheExpired
 	}
